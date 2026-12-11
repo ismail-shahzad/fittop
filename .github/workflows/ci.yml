@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck python3-gi python3-gi-cairo gir1.2-gtk-4.0
+          pipx install ruff
+
+      - name: Lint shell
+        run: shellcheck fittop install.sh
+
+      - name: Lint Python
+        run: |
+          ruff check
+          ruff format --check
+
+      - name: Unit tests (fittop-guard)
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Smoke tests
+        run: |
+          bash -n fittop
+          timeout 4 ./fittop 1 > tui.txt || true
+          grep -q "Model server" tui.txt
+          ./fittop-guard --report
+          /usr/bin/python3 ./fittop-gui --help

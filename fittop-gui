@@ -1,0 +1,429 @@
+#!/usr/bin/python3
+"""fittop-gui — a small live graph window: does your local LLM fit on this machine?
+
+Reads /proc and /sys directly (no helper processes), redraws one widget every 2 s,
+keeps 4 minutes of history. Uses GTK 4 if available, otherwise GTK 3.
+
+  fittop-gui                 # update every 2 s
+  fittop-gui --interval 5    # lighter still
+Environment: FITTOP_PROCESS (regex for the model-server command line),
+             FITTOP_GTK=3 (force GTK 3), FITTOP_GPU_DIR (sysfs GPU device dir).
+Close with the window button, Esc or q.
+"""
+
+import argparse
+import glob
+import os
+import re
+import time
+from collections import deque
+
+import gi
+
+# Draw with plain CPU/cairo rendering: a 2-second graph doesn't need the GPU,
+# and on an iGPU laptop the GPU belongs to the model.
+os.environ.setdefault("GSK_RENDERER", "cairo")
+
+try:
+    import cairo  # noqa: F401  (registers the cairo bridge GTK needs for drawing)
+except ImportError:
+    raise SystemExit("Missing Python cairo bindings: sudo apt install python3-gi-cairo") from None
+
+try:
+    if os.environ.get("FITTOP_GTK") == "3":  # force GTK 3
+        raise ValueError
+    gi.require_version("Gtk", "4.0")
+    GTK4 = True
+except ValueError:
+    gi.require_version("Gtk", "3.0")
+    GTK4 = False
+from gi.repository import GLib, Gtk  # noqa: E402
+
+PROCESS_PATTERN = re.compile(
+    os.environ.get(
+        "FITTOP_PROCESS", r"lmstudio/extensions/backends/llama\.cpp|llama-server|ollama runner"
+    )
+)
+SYSLOG = "/var/log/syslog"
+HISTORY = 120  # samples kept per graph
+
+GiB = 1024**3
+MiB = 1024**2
+
+# colours (r, g, b)
+BG = (0.11, 0.12, 0.14)
+PANEL = (0.16, 0.17, 0.20)
+TEXT = (0.90, 0.91, 0.93)
+DIM = (0.60, 0.62, 0.66)
+OK = (0.30, 0.78, 0.47)
+WARN = (0.95, 0.70, 0.25)
+BAD = (0.93, 0.33, 0.31)
+LINE = {
+    "cpu": (0.38, 0.62, 0.98),
+    "ram": (0.30, 0.78, 0.47),
+    "llama": (0.73, 0.52, 0.98),
+    "gpu": (0.98, 0.55, 0.30),
+    "gtt": (0.95, 0.75, 0.30),
+    "swap": (0.93, 0.33, 0.31),
+    "disk": (0.30, 0.80, 0.85),
+}
+
+
+# ---------------------------------------------------------------- data sources
+
+
+def read_meminfo():
+    info = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            key, rest = line.split(":", 1)
+            if key in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+                info[key] = int(rest.split()[0]) * 1024
+    return info
+
+
+def read_cpu_times():
+    with open("/proc/stat") as f:
+        fields = [int(x) for x in f.readline().split()[1:]]
+    idle = fields[3] + fields[4]  # idle + iowait
+    return sum(fields), idle, fields[4]
+
+
+def read_vmstat():
+    want = {"pgpgin": 0, "pswpin": 0, "pswpout": 0}
+    with open("/proc/vmstat") as f:
+        for line in f:
+            key, value = line.split()
+            if key in want:
+                want[key] = int(value)
+    return want
+
+
+def read_int(path):
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def find_gpu_dir():
+    if os.environ.get("FITTOP_GPU_DIR"):  # override for testing / multi-GPU machines
+        return os.environ["FITTOP_GPU_DIR"]
+    for d in sorted(glob.glob("/sys/class/drm/card*/device")):
+        if os.path.exists(os.path.join(d, "mem_info_gtt_total")) or os.path.exists(
+            os.path.join(d, "gpu_busy_percent")
+        ):
+            return d
+    return None
+
+
+def find_model_pid():
+    """PID of the first process whose command line matches PROCESS_PATTERN."""
+    me = str(os.getpid())
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or entry == me:
+            continue
+        try:
+            with open(f"/proc/{entry}/cmdline", "rb") as f:
+                cmdline = f.read(4096).replace(b"\0", b" ").decode("utf-8", "replace")
+        except OSError:
+            continue
+        if PROCESS_PATTERN.search(cmdline):
+            return int(entry)
+    return None
+
+
+def read_rss(pid):
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return None
+
+
+class Sampler:
+    """Collects one snapshot per tick; keeps short histories for the graphs."""
+
+    def __init__(self):
+        self.gpu_dir = find_gpu_dir()
+        self.page_kb = 4  # pswpin/out are in pages
+        self.prev_cpu = read_cpu_times()
+        self.prev_vm = read_vmstat()
+        self.prev_t = time.monotonic()
+        self.prev_log = self._log_size()
+        self.llama_pid = None
+        self.ticks = 0
+        self.hist = {k: deque([0.0] * HISTORY, maxlen=HISTORY) for k in LINE}
+        self.now = {}
+
+    @staticmethod
+    def _log_size():
+        try:
+            return os.stat(SYSLOG).st_size
+        except OSError:
+            return None
+
+    def sample(self):
+        t = time.monotonic()
+        dt = max(t - self.prev_t, 1e-3)
+        n = {}
+
+        total, idle, iowait = read_cpu_times()
+        pt, pi, pw = self.prev_cpu
+        span = max(total - pt, 1)
+        n["cpu"] = 100.0 * (span - (idle - pi)) / span
+        n["iowait"] = 100.0 * (iowait - pw) / span
+        self.prev_cpu = (total, idle, iowait)
+
+        mem = read_meminfo()
+        n["mem_total"], n["mem_avail"] = mem["MemTotal"], mem["MemAvailable"]
+        n["ram"] = 100.0 * (1 - mem["MemAvailable"] / mem["MemTotal"])
+        n["swap_total"] = mem["SwapTotal"]
+        n["swap_used"] = mem["SwapTotal"] - mem["SwapFree"]
+        n["swap"] = 100.0 * n["swap_used"] / mem["SwapTotal"] if mem["SwapTotal"] else 0.0
+
+        vm = read_vmstat()
+        n["disk_kbs"] = (vm["pgpgin"] - self.prev_vm["pgpgin"]) / dt
+        n["swapout_kbs"] = (vm["pswpout"] - self.prev_vm["pswpout"]) * self.page_kb / dt
+        self.prev_vm = vm
+        n["disk"] = min(n["disk_kbs"] / 1024 / 200 * 100, 100.0)  # graph scale: 200 MB/s = top
+
+        # llama.cpp process: re-scan /proc only when we lost it (at most every 5 ticks)
+        rss = read_rss(self.llama_pid) if self.llama_pid else None
+        if rss is None:
+            self.llama_pid = None
+            if self.ticks % 5 == 0:
+                self.llama_pid = find_model_pid()
+                rss = read_rss(self.llama_pid) if self.llama_pid else None
+        n["llama_rss"] = rss
+        n["llama"] = 100.0 * rss / mem["MemTotal"] if rss else 0.0
+
+        n["gpu_busy"] = n["gtt_used"] = n["gtt_total"] = None
+        if self.gpu_dir:
+            n["gpu_busy"] = read_int(os.path.join(self.gpu_dir, "gpu_busy_percent"))
+            n["gtt_used"] = read_int(os.path.join(self.gpu_dir, "mem_info_gtt_used"))
+            n["gtt_total"] = read_int(os.path.join(self.gpu_dir, "mem_info_gtt_total"))
+        n["gpu"] = float(n["gpu_busy"] or 0)
+        n["gtt"] = (
+            100.0 * n["gtt_used"] / n["gtt_total"] if n["gtt_used"] and n["gtt_total"] else 0.0
+        )
+
+        st = os.statvfs("/")
+        n["disk_free"] = st.f_bavail * st.f_frsize
+
+        size = self._log_size()
+        n["log_size"] = size
+        n["log_rate"] = None
+        if size is not None and self.prev_log is not None and size >= self.prev_log:
+            n["log_rate"] = (size - self.prev_log) / dt * 60  # bytes per minute
+        self.prev_log = size
+
+        self.prev_t = t
+        self.ticks += 1
+        for key in self.hist:
+            self.hist[key].append(n[key])
+        self.now = n
+
+    def verdict(self):
+        n = self.now
+        if not n:
+            return OK, "Starting…"
+        if (n["log_rate"] or 0) >= 10 * MiB:
+            return BAD, "Syslog flooding: run fittop-guard --watch"
+        if n["disk_free"] < 5 * GiB:
+            return BAD, "Under 5 GB free on /: run fittop-guard --report"
+        if n["disk_kbs"] > 20000 or n["swapout_kbs"] > 5000:
+            return BAD, "Heavy disk/swap traffic: model doesn't fit"
+        if n["mem_avail"] < 2 * GiB:
+            return WARN, "Under 2 GB RAM available: close tabs or lower context"
+        return OK, "Fits in RAM"
+
+
+# ---------------------------------------------------------------- drawing
+
+
+def gb(value):
+    return f"{value / GiB:.1f} GB" if value >= GiB or value == 0 else f"{value / MiB:.0f} MB"
+
+
+def rows_for(n):
+    """(key, label, value text, colour) for each graph row."""
+    rows = [("cpu", "CPU", f"{n['cpu']:.0f}%  (disk wait {n['iowait']:.0f}%)", None)]
+    rows.append(
+        (
+            "ram",
+            "RAM used",
+            f"{gb(n['mem_avail'])} free of {gb(n['mem_total'])}",
+            WARN if n["mem_avail"] < 2 * GiB else None,
+        )
+    )
+    if n["llama_rss"]:
+        rows.append(("llama", "Model server", gb(n["llama_rss"]), None))
+    else:
+        rows.append(("llama", "Model server", "not found", DIM))
+    if n["gpu_busy"] is not None:
+        rows.append(("gpu", "GPU busy", f"{n['gpu_busy']}%", None))
+    if n["gtt_used"] is not None and n["gtt_total"]:
+        rows.append(
+            (
+                "gtt",
+                "GPU memory",
+                f"{gb(n['gtt_used'])} of {gb(n['gtt_total'])}",
+                WARN if n["gtt_used"] > 0.95 * n["gtt_total"] else None,
+            )
+        )
+    rows.append(
+        (
+            "swap",
+            "Swap",
+            f"{gb(n['swap_used'])} of {gb(n['swap_total'])}",
+            WARN if n["swapout_kbs"] > 5000 else None,
+        )
+    )
+    rows.append(
+        (
+            "disk",
+            "Disk reads",
+            f"{n['disk_kbs'] / 1024:.1f} MB/s",
+            BAD if n["disk_kbs"] > 20000 else None,
+        )
+    )
+    return rows
+
+
+def draw(sampler, cr, width, height):
+    cr.set_source_rgb(*BG)
+    cr.paint()
+    cr.select_font_face("Sans")
+    n = sampler.now
+    if not n:
+        return
+
+    pad, row_h, gap = 12, 46, 6
+    y = pad
+    for key, label, value, colour in rows_for(n):
+        cr.set_source_rgb(*PANEL)
+        cr.rectangle(pad, y, width - 2 * pad, row_h)
+        cr.fill()
+        # text
+        cr.set_font_size(12)
+        cr.set_source_rgb(*TEXT)
+        cr.move_to(pad + 8, y + 17)
+        cr.show_text(label)
+        cr.set_source_rgb(*(colour or DIM))
+        cr.move_to(pad + 8, y + 35)
+        cr.set_font_size(11)
+        cr.show_text(value)
+        # sparkline (0–100 scale)
+        gx, gw = pad + 170, width - 2 * pad - 178
+        if gw > 20:
+            values = sampler.hist[key]
+            step = gw / (len(values) - 1)
+            r, g, b = LINE[key]
+            cr.move_to(gx, y + row_h - 4)
+            for i, v in enumerate(values):
+                cr.line_to(gx + i * step, y + row_h - 4 - (row_h - 10) * min(max(v, 0), 100) / 100)
+            cr.line_to(gx + gw, y + row_h - 4)
+            cr.close_path()
+            cr.set_source_rgba(r, g, b, 0.18)
+            cr.fill_preserve()
+            cr.new_path()
+            for i, v in enumerate(values):
+                py = y + row_h - 4 - (row_h - 10) * min(max(v, 0), 100) / 100
+                (cr.move_to if i == 0 else cr.line_to)(gx + i * step, py)
+            cr.set_source_rgb(r, g, b)
+            cr.set_line_width(1.5)
+            cr.stroke()
+        y += row_h + gap
+
+    # footer: disk + syslog
+    cr.set_font_size(11)
+    cr.set_source_rgb(*DIM)
+    foot = f"Disk free on /: {gb(n['disk_free'])}"
+    if n["log_size"] is not None:
+        foot += f"     Syslog: {n['log_size'] / MiB:.0f} MB"
+        if n["log_rate"] is not None:
+            foot += f" (+{n['log_rate'] / MiB:.1f} MB/min)"
+    cr.move_to(pad, y + 12)
+    cr.show_text(foot)
+    y += 22
+
+    # verdict bar
+    colour, text = sampler.verdict()
+    cr.set_source_rgb(*colour)
+    cr.rectangle(pad, y, width - 2 * pad, 30)
+    cr.fill()
+    cr.set_source_rgb(0.08, 0.08, 0.09)
+    cr.set_font_size(13)
+    cr.move_to(pad + 10, y + 20)
+    cr.show_text(("✓  " if colour == OK else "⚠  ") + text)
+
+
+# ---------------------------------------------------------------- window
+
+
+def build(app_or_none, interval):
+    sampler = Sampler()
+    area = Gtk.DrawingArea()
+    height = 7 * 52 + 80
+
+    if GTK4:
+        win = Gtk.ApplicationWindow(application=app_or_none, title="fittop")
+        area.set_draw_func(lambda a, cr, w, h: draw(sampler, cr, w, h))
+        win.set_child(area)
+        keys = Gtk.EventControllerKey()
+        keys.connect(
+            "key-pressed", lambda c, kv, kc, st: kv in (113, 65307) and (win.close() or True)
+        )
+        win.add_controller(keys)
+    else:
+        win = Gtk.Window(title="fittop")
+        area.connect(
+            "draw",
+            lambda a, cr: draw(sampler, cr, a.get_allocated_width(), a.get_allocated_height()),
+        )
+        win.add(area)
+        win.connect("destroy", Gtk.main_quit)
+        win.connect(
+            "key-press-event", lambda w, e: e.keyval in (113, 65307) and (Gtk.main_quit() or True)
+        )
+    win.set_default_size(520, height)
+
+    def tick():
+        sampler.sample()
+        area.queue_draw()
+        return True
+
+    tick()
+    GLib.timeout_add_seconds(interval, tick)
+    if GTK4:
+        win.present()
+    else:
+        win.show_all()
+    return win
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Live graphs: does your local LLM fit on this machine?"
+    )
+    parser.add_argument(
+        "--interval", type=int, default=2, help="seconds between updates (default 2)"
+    )
+    args = parser.parse_args()
+    interval = max(1, args.interval)
+    if GTK4:
+        app = Gtk.Application(application_id="io.github.fittop.Fittop")
+        app.connect("activate", lambda a: build(a, interval))
+        app.run([])
+    else:
+        build(None, interval)
+        Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

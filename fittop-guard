@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""fittop-guard: inspect memory/disk pressure, find syslog floods, run confirmed cleanups."""
+
+import argparse
+from collections import Counter
+from contextlib import ExitStack
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+
+@dataclass(frozen=True)
+class Process:
+    pid: int
+    parent: int
+    uid: int
+    state: str
+    rss: int
+    cpu: float
+    name: str
+
+
+def processes():
+    output = subprocess.check_output(
+        ["ps", "-e", "-o", "pid=,ppid=,uid=,state=,rss=,pcpu=,comm="],
+        text=True,
+        errors="replace",
+        env=dict(os.environ, LC_ALL="C"),
+    )
+    result = {}
+    for line in output.splitlines():
+        pid, parent, uid, state, rss, cpu, *command = line.split(None, 6)
+        result[int(pid)] = Process(
+            int(pid),
+            int(parent),
+            int(uid),
+            state,
+            int(rss),
+            float(cpu),
+            command[0] if command else "",
+        )
+    return result
+
+
+SYSLOG = Path("/var/log/syslog")
+FLOOD_MIB_PER_MIN = 10
+SAMPLE_BYTES = 1024 * 1024
+
+
+def cpu_ticks():
+    """Return {pid: utime+stime ticks} for every readable /proc/<pid>/stat."""
+    ticks = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            data = (entry / "stat").read_text()
+        except OSError:
+            continue
+        # fields after the ")" that closes the command name; utime/stime are fields 14/15
+        fields = data[data.rfind(")") + 2 :].split()
+        try:
+            ticks[int(entry.name)] = int(fields[11]) + int(fields[12])
+        except (IndexError, ValueError):
+            continue
+    return ticks
+
+
+def current_cpu(interval=1.0):
+    """CPU % per pid measured over `interval` seconds (100 = one full core)."""
+    hz = os.sysconf("SC_CLK_TCK")
+    before = cpu_ticks()
+    time.sleep(interval)
+    after = cpu_ticks()
+    return {
+        pid: (after[pid] - before[pid]) * 100 / (hz * interval)
+        for pid in after.keys() & before.keys()
+    }
+
+
+def show_report(table):
+    memory = {}
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        key, value = line.split(":", 1)
+        if key in {"MemAvailable", "MemTotal", "SwapFree", "SwapTotal"}:
+            memory[key] = int(value.split()[0])
+    gib = 1024**2
+    swap = memory["SwapTotal"] - memory["SwapFree"]
+    disk = shutil.disk_usage("/")
+    print(f"RAM available: {memory['MemAvailable'] / gib:.2f} / {memory['MemTotal'] / gib:.2f} GiB")
+    print(f"Swap used: {swap / gib:.2f} / {memory['SwapTotal'] / gib:.2f} GiB")
+    print(f"Root filesystem available: {disk.free / 1024**3:.2f} GiB")
+    print("\nLargest live processes by RSS (shared pages can appear in multiple rows)")
+    live = [proc for proc in table.values() if proc.state != "Z"]
+    show_process_rows(sorted(live, key=lambda proc: proc.rss, reverse=True)[:5])
+    print("\nTop live processes by CPU right now (1 s sample, 100% = one core)")
+    now = current_cpu()
+    busy = [proc for proc in live if proc.pid in now]
+    show_process_rows(sorted(busy, key=lambda proc: now[proc.pid], reverse=True)[:5], now)
+
+
+def show_process_rows(rows, cpu=None):
+    print(f"{'PID':>8} {'UID':>8} {'RSS MiB':>10} {'CPU %':>7}  COMMAND")
+    for proc in rows:
+        value = cpu[proc.pid] if cpu is not None else proc.cpu
+        print(f"{proc.pid:>8} {proc.uid:>8} {proc.rss / 1024:>10.1f} {value:>7.1f}  {proc.name!r}")
+
+
+def syslog_source(line):
+    """Return 'tag[pid]' for a classic or RFC 3339 syslog line, or None."""
+    parts = line.split()
+    if not parts:
+        return None
+    # RFC 3339 (Ubuntu 23.10+): "2026-12-12T01:41:00.1+05:00 host tag[pid]: msg"
+    # classic:                  "Dec 12 01:41:00 host tag[pid]: msg"
+    index = 2 if "T" in parts[0] and parts[0][:1].isdigit() else 4
+    if len(parts) <= index:
+        return None
+    return parts[index].rstrip(":") or None
+
+
+class SyslogWatch:
+    """Track syslog growth between watch iterations and name the noisiest sources."""
+
+    def __init__(self, path=SYSLOG):
+        self.path = path
+        self.size = None
+        self.when = None
+
+    def check(self):
+        try:
+            size = self.path.stat().st_size
+        except OSError as error:
+            print(f"\nSyslog: {self.path} unavailable ({error.strerror}).")
+            return
+        now = time.monotonic()
+        previous, then = self.size, self.when
+        self.size, self.when = size, now
+        if previous is None:
+            print(f"\nSyslog: {size / 1024**2:.1f} MiB (growth shown from the next check).")
+            return
+        if size < previous:
+            print(f"\nSyslog: rotated or truncated, now {size / 1024**2:.1f} MiB.")
+            return
+        grown = size - previous
+        rate = grown / 1024**2 / max(now - then, 1e-6) * 60
+        flag = "  ⚠ FLOOD" if rate >= FLOOD_MIB_PER_MIN else ""
+        print(
+            f"\nSyslog: {size / 1024**2:.1f} MiB, +{grown / 1024**2:.2f} MiB "
+            f"({rate:.1f} MiB/min){flag}"
+        )
+        if grown:
+            self.show_sources(previous, size)
+
+    def show_sources(self, start, end):
+        start = max(start, end - SAMPLE_BYTES)
+        try:
+            with self.path.open("rb") as log:
+                log.seek(start)
+                chunk = log.read(end - start)
+        except PermissionError:
+            print("  (Can't read the new lines. Use sudo, or join the adm group, to see sources.)")
+            return
+        except OSError as error:
+            print(f"  (Can't read the new lines: {error.strerror}.)")
+            return
+        lines = chunk.decode("utf-8", "replace").splitlines()[1:]  # first line may be partial
+        sources = Counter(filter(None, map(syslog_source, lines)))
+        if not sources:
+            return
+        total = sum(sources.values())
+        print("  Busiest sources in the new lines:")
+        for source, count in sources.most_common(3):
+            print(f"    {count:>7} ({count * 100 / total:4.0f}%)  {source}")
+
+
+def show_zombies(table):
+    zombies = [proc for proc in table.values() if proc.state == "Z"]
+    if not zombies:
+        print("\nNo zombie processes found.")
+        return zombies
+    print("\nZombie processes")
+    print(f"{'PID':>8} {'UID':>8} {'PPID':>8}  COMMAND / PARENT")
+    for child in zombies:
+        parent = table.get(child.parent)
+        parent_name = repr(parent.name) if parent else "(exited or unavailable)"
+        print(f"{child.pid:>8} {child.uid:>8} {child.parent:>8}  {child.name!r} / {parent_name}")
+    return zombies
+
+
+def confirm(prompt):
+    if not sys.stdin.isatty():
+        print("An interactive terminal is required for cleanup.")
+        return False
+    if input(f"{prompt} Type yes to confirm: ").strip().lower() == "yes":
+        return True
+    print("Cancelled.")
+    return False
+
+
+def process_uid():
+    uid = os.geteuid()
+    if uid == 0:
+        raise RuntimeError("Run process actions as a regular user without sudo.")
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        raise RuntimeError("Process actions require Python 3.9+ and Linux 5.3+.")
+    return uid
+
+
+def protected_pids(table):
+    protected = {0, 1}
+    pid = os.getpid()
+    while pid > 1 and pid not in protected:
+        protected.add(pid)
+        proc = table.get(pid)
+        if not proc:
+            break
+        pid = proc.parent
+    return protected
+
+
+def process_handle(pid, stack):
+    fd = os.pidfd_open(pid)
+    stack.callback(os.close, fd)
+    return fd
+
+
+def wait_for_exit(fd, timeout_ms):
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    return bool(poller.poll(timeout_ms))
+
+
+def notify_parents(table, zombies):
+    uid = process_uid()
+    protected = protected_pids(table)
+    groups = {}
+    for child in zombies:
+        parent = table.get(child.parent)
+        if child.uid == uid and parent and parent.uid == uid and parent.pid not in protected:
+            groups.setdefault(parent.pid, set()).add(child.pid)
+    if not groups:
+        print("No eligible same-user parents to notify.")
+        return
+
+    with ExitStack() as stack:
+        handles = {}
+        for pid in groups:
+            try:
+                handles[pid] = process_handle(pid, stack)
+            except ProcessLookupError:
+                continue
+
+        shown = processes()
+        eligible = {}
+        for pid, fd in handles.items():
+            parent = shown.get(pid)
+            children = {
+                child.pid
+                for child in shown.values()
+                if child.state == "Z" and child.uid == uid and child.parent == pid
+            }
+            children &= groups[pid]
+            if (
+                parent
+                and parent.uid == uid
+                and parent.state != "Z"
+                and children
+                and not wait_for_exit(fd, 0)
+            ):
+                eligible[pid] = children
+        if not eligible:
+            print("The eligible processes have already changed or exited.")
+            return
+
+        print("\nZombie cleanup candidates")
+        for pid, children in eligible.items():
+            listed = ", ".join(str(child) for child in sorted(children))
+            print(f"  Parent {pid} ({shown[pid].name!r}), zombies {listed}")
+        if not confirm("Notify these parents with SIGCHLD so they can reap their zombies?"):
+            return
+
+        current = processes()
+        attempted = {}
+        for pid, children in eligible.items():
+            parent = current.get(pid)
+            if not parent or (parent.uid, parent.name) != (uid, shown[pid].name):
+                continue
+            remaining = {
+                child.pid
+                for child in current.values()
+                if child.state == "Z" and child.uid == uid and child.parent == pid
+            }
+            if not children & remaining:
+                continue
+            try:
+                signal.pidfd_send_signal(handles[pid], signal.SIGCHLD)
+                attempted[pid] = children & remaining
+            except ProcessLookupError:
+                continue
+
+    if not attempted:
+        print("The candidates changed before notification.")
+        return
+    time.sleep(0.5)
+    after = processes()
+    for pid, children in attempted.items():
+        remaining = [
+            child
+            for child in children
+            if child in after and after[child].state == "Z" and after[child].parent == pid
+        ]
+        if remaining:
+            print(f"Parent {pid} notified. Still zombies: {', '.join(map(str, sorted(remaining)))}")
+        else:
+            print(f"Parent {pid} notified. Listed zombies are gone.")
+
+
+def stop_process(pid):
+    uid = process_uid()
+    if pid <= 1:
+        raise RuntimeError("Choose a live process PID greater than 1.")
+    with ExitStack() as stack:
+        fd = process_handle(pid, stack)
+        table = processes()
+        proc = table.get(pid)
+        if (
+            not proc
+            or proc.uid != uid
+            or proc.state in {"Z", "X"}
+            or pid in protected_pids(table)
+            or wait_for_exit(fd, 0)
+        ):
+            raise RuntimeError("Choose an unprotected, live process owned by your user.")
+        print(f"PID {pid}  {proc.name!r}  state {proc.state}  RSS {proc.rss / 1024:.1f} MiB")
+        if not confirm("Send SIGTERM? This can interrupt work or close the application."):
+            return
+        current = processes().get(pid)
+        if not current or (current.uid, current.name) != (uid, proc.name):
+            raise RuntimeError("Process identity changed before confirmation.")
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+        if wait_for_exit(fd, 2000):
+            print(f"PID {pid} exited.")
+        else:
+            print(f"PID {pid} is still running after SIGTERM.")
+
+
+def clear_log(log):
+    if log.name not in {"syslog", "messages"} and log.suffix != ".log":
+        raise RuntimeError("Choose an explicit .log file, syslog, or messages.")
+    fd = os.open(log, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        original = os.fstat(fd)
+        if not stat.S_ISREG(original.st_mode) or original.st_nlink != 1:
+            raise RuntimeError("Choose a regular log file with a single hard link.")
+        if original.st_size == 0:
+            print("The log is empty.")
+            return
+        print(f"Log {str(log)!r} has {original.st_size / 1024**2:.1f} MiB of data.")
+        if not confirm("Clear the log in place and retain only a private tail sample?"):
+            return
+
+        size = original.st_size
+        offset = max(0, size - 128 * 1024)
+        tail = os.pread(fd, size - offset, offset)
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=log.parent,
+            prefix=f"{log.name}-cleanup-sample-",
+            suffix=".bak",
+            delete=False,
+        ) as sample:
+            sample.write(tail)
+            sample.flush()
+            os.fsync(sample.fileno())
+        print(f"Private tail sample saved to {sample.name!r}.")
+        # The open descriptor must still be the file under review. A busy log (syslog is
+        # written constantly) will have grown, which is fine; being replaced or re-linked is not.
+        current = log.lstat()
+        if (current.st_dev, current.st_ino, current.st_nlink) != (
+            original.st_dev,
+            original.st_ino,
+            original.st_nlink,
+        ):
+            raise RuntimeError("The log was rotated or replaced during review. Re-run the command.")
+        grown = current.st_size - original.st_size
+        os.ftruncate(fd, 0)
+        note = (
+            f" ({grown / 1024**2:.1f} MiB written during review was also cleared)"
+            if grown > 0
+            else ""
+        )
+        print(f"Cleared {str(log)!r}{note}.")
+    finally:
+        os.close(fd)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--report", action="store_true", help="inspect once without prompting")
+    mode.add_argument(
+        "--watch",
+        action="store_true",
+        help="inspect every 15 seconds, including syslog growth and its busiest sources",
+    )
+    mode.add_argument("--stop", type=int, metavar="PID", help="review and stop a live process")
+    mode.add_argument(
+        "--clear-log", type=Path, metavar="PATH", help="review and truncate one named log"
+    )
+    args = parser.parse_args()
+    try:
+        if args.stop is not None:
+            stop_process(args.stop)
+        elif args.clear_log is not None:
+            clear_log(args.clear_log)
+        else:
+            syslog = SyslogWatch() if args.watch else None
+            while True:
+                if args.watch:
+                    print(f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} ===")
+                table = processes()
+                show_report(table)
+                if syslog:
+                    syslog.check()
+                zombies = show_zombies(table)
+                if not args.watch:
+                    if zombies and not args.report and sys.stdin.isatty() and os.geteuid():
+                        notify_parents(table, zombies)
+                    break
+                print(flush=True)
+                time.sleep(15)
+    except (OSError, RuntimeError, EOFError, subprocess.CalledProcessError) as error:
+        print(f"Stopped: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print()
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

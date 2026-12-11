@@ -1,0 +1,8 @@
+line-length = 100
+target-version = "py39"
+include = ["fittop-gui", "fittop-guard", "tests/*.py"]
+
+[lint]
+select = ["E", "F", "W", "B", "UP", "SIM", "PL"]
+# magic numbers, long functions and many branches are fine for small system scripts
+ignore = ["PLR2004", "PLR0912", "PLR0913", "PLR0915", "PLW0603"]

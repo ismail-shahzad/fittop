@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# fittop — does your local LLM fit? Live RAM/swap/GPU-memory/disk view for shared-memory laptops.
+# Usage: fittop [interval_seconds]   (Ctrl+C to quit)
+# Model-server process pattern can be overridden with FITTOP_PROCESS (extended regex).
+case "${1:-}" in -h|--help) sed -n '2,4p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+interval="${1:-2}"
+case "$interval" in ''|*[!0-9]*|0) echo "fittop: interval must be a whole number of seconds (1 or more)" >&2; exit 2 ;; esac
+PATTERN="${FITTOP_PROCESS:-lmstudio/extensions/backends/llama\.cpp|llama-server|ollama runner}"
+gb() { awk -v b="$1" 'BEGIN { printf "%.1f GB", b / 1073741824 }'; }
+mb() { awk -v b="$1" 'BEGIN { printf "%.1f MB", b / 1048576 }'; }
+SYSLOG=/var/log/syslog
+prev_log_size="" prev_log_time=""
+
+while true; do
+  # sample disk reads/swap over one second (second vmstat line = live values)
+  read -r si so bi us wa < <(vmstat 1 2 | tail -1 | awk '{print $7,$8,$9,$13,$16}')
+
+  mem_total=$(awk '/^MemTotal/ {print $2*1024}' /proc/meminfo)
+  mem_avail=$(awk '/^MemAvailable/ {print $2*1024}' /proc/meminfo)
+  swap_total=$(awk '/^SwapTotal/ {print $2*1024}' /proc/meminfo)
+  swap_free=$(awk '/^SwapFree/ {print $2*1024}' /proc/meminfo)
+
+  pid=$(pgrep -f -- "$PATTERN" | head -1)
+
+  disk_free=$(df -B1 --output=avail / | tail -1 | tr -d ' ')
+  log_rate=""
+  if log_size=$(stat -c %s "$SYSLOG" 2>/dev/null); then
+    now_s=$(date +%s)
+    if [ -n "$prev_log_size" ] && [ "$log_size" -ge "$prev_log_size" ] && [ "$now_s" -gt "$prev_log_time" ]; then
+      log_rate=$(( (log_size - prev_log_size) * 60 / (now_s - prev_log_time) ))   # bytes/min
+    fi
+    prev_log_size=$log_size prev_log_time=$now_s
+  fi
+
+  clear
+  echo "fittop  $(date +%T)   (every ${interval}s, Ctrl+C to quit)"
+  echo
+  echo "RAM available : $(gb "$mem_avail") of $(gb "$mem_total")"
+  echo "Swap used     : $(gb $((swap_total - swap_free))) of $(gb "$swap_total")"
+  echo
+  if [ -n "$pid" ]; then
+    read -r rss cpu < <(ps -o rss=,pcpu= -p "$pid")
+    echo "Model server  : RES $(gb $((rss * 1024)))   CPU ${cpu}%   (pid $pid)"
+  else
+    echo "Model server  : not found (no model loaded? see FITTOP_PROCESS)"
+  fi
+  for d in /sys/class/drm/card*/device; do
+    [ -f "$d/mem_info_gtt_used" ] || continue
+    echo "GPU memory    : GTT $(gb "$(cat "$d/mem_info_gtt_used")") of $(gb "$(cat "$d/mem_info_gtt_total")")   VRAM $(gb "$(cat "$d/mem_info_vram_used")") of $(gb "$(cat "$d/mem_info_vram_total")")"
+  done
+  echo
+  echo "Disk reads    : ${bi} KB/s   swap in/out: ${si}/${so} KB/s"
+  echo "CPU           : ${us}% busy, ${wa}% waiting on disk"
+  echo "Disk free (/) : $(gb "$disk_free")"
+  if [ -n "${log_size:-}" ]; then
+    echo "Syslog        : $(mb "$log_size")${log_rate:+, growing $(mb "$log_rate")/min}"
+  fi
+  echo
+  # verdict
+  avail_gb=$(awk -v a="$mem_avail" 'BEGIN { printf "%d", a / 1073741824 }')
+  if [ "${log_rate:-0}" -ge $((10 * 1024 * 1024)) ]; then
+    echo "⚠  Syslog is flooding (10+ MB/min). Find the source: fittop-guard --watch"
+  elif [ "$disk_free" -lt $((5 * 1024 * 1024 * 1024)) ]; then
+    echo "⚠  Under 5 GB free on /. Check sizes: fittop-guard --report"
+  elif [ "${bi:-0}" -gt 20000 ] || [ "${so:-0}" -gt 5000 ]; then
+    echo "⚠  Heavy disk/swap traffic: the model doesn't fit. Close apps or use a smaller quant/context."
+  elif [ "$avail_gb" -lt 2 ]; then
+    echo "⚠  Under 2 GB available: one more browser tab may start swapping."
+  else
+    echo "✓  Fits in RAM."
+  fi
+  sleep "$((interval > 1 ? interval - 1 : 0))"
+done
