@@ -164,15 +164,18 @@ class SyslogWatch:
         start = max(start, end - SAMPLE_BYTES)
         try:
             with self.path.open("rb") as log:
-                log.seek(start)
+                log.seek(max(0, start - 1))
+                partial = start > 0 and log.read(1) != b"\n"
                 chunk = log.read(end - start)
+                if partial:
+                    chunk = chunk.partition(b"\n")[2]
         except PermissionError:
             print("  (Can't read the new lines. Use sudo, or join the adm group, to see sources.)")
             return
         except OSError as error:
             print(f"  (Can't read the new lines: {error.strerror}.)")
             return
-        lines = chunk.decode("utf-8", "replace").splitlines()[1:]  # first line may be partial
+        lines = chunk.decode("utf-8", "replace").splitlines()
         sources = Counter(filter(None, map(syslog_source, lines)))
         if not sources:
             return

@@ -84,6 +84,8 @@ Syslog: 2350.4 MiB, +31.20 MiB (124.8 MiB/min)  ⚠ FLOOD
   Busiest sources in the new lines:
     11240 (  96%)  update-notifier-crash[4242]
 ```
+For large bursts, source counts cover the last 1 MiB of new data. A line that starts before the sample is not counted.
+
 The number in brackets is the PID. Check it against the CPU list, then stop it with `fittop-guard --stop 4242`. Reading syslog needs the `adm` group, which Ubuntu's first user is usually in. Check with `groups`.
 
 **Stopping a process (`--stop`)** only works on processes you own, and refuses to run under sudo. It shows the process's name, state and memory, asks you to type `yes`, checks it's still the same process, then sends `SIGTERM`. That can interrupt work, such as unsaved chats in the app you stop.
