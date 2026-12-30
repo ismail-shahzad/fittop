@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `fittop-guard --watch` now counts the first complete syslog line in each sample, including when only one line arrived.
+
 ## 0.1.0 (2026-12-12)
 
 First public release.

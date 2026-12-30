@@ -59,6 +59,22 @@ class SyslogWatchTests(unittest.TestCase):
     def tearDown(self):
         self.dir.cleanup()
 
+    def test_single_complete_line_is_counted(self):
+        self.path.write_text("Dec 12 01:40:00 host previous[4]: before\n")
+        captured(self.watch.check)
+        with self.path.open("a") as log:
+            log.write("Dec 12 01:41:00 host quiet[1]: hello\n")
+        output = captured(self.watch.check)
+        self.assertIn("1 ( 100%)  quiet[1]", output)
+        self.assertNotIn("previous[4]", output)
+
+    def test_sample_starting_mid_line_skips_only_that_fragment(self):
+        lines = b"not-a-date Dec 12 01:41:00 host wrong: msg\nDec 12 01:41:01 host correct: msg\n"
+        self.path.write_bytes(lines)
+        output = captured(self.watch.show_sources, 11, len(lines))
+        self.assertIn("1 ( 100%)  correct", output)
+        self.assertNotIn("wrong", output)
+
     def test_flood_is_flagged_with_source(self):
         captured(self.watch.check)
         with self.path.open("a") as log:
